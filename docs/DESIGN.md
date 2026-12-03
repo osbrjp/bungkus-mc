@@ -304,8 +304,10 @@ that live outside the workspace (inside the repository, as an agent's own
 `.claude/worktrees/<name>`, or in a temporary folder) are listed the same
 way, from `<repo>/.git/worktrees/*/gitdir`; they cannot be moved to the
 Trash from mc. Submodules and worktrees of repositories outside the
-workspace stay top level. The workspace is listed again every 5 s, so a
-new worktree appears by itself.
+workspace stay top level. A worktree row shows only while one of mc's
+sessions was started in it; otherwise it is hidden (its sessions show
+under the repository, and `c` still finds it). The workspace is listed
+again every 5 s, so a new worktree appears by itself.
 
 Drag a pane's right border (where two panes meet) with the mouse to
 resize it; the widths stay within their range, the output pane keeps 40
@@ -1290,7 +1292,7 @@ the same frame.
 | `!` · `ctrl-]`                                    | jump to the next needs-you session **across projects**: switches the sidebar selection to that project, selects the card, and enters the output pane (INTERACT) so the answer can be typed at once |
 | `z`                                               | zoom the output pane (toggle; stays in the current mode — from INTERACT: `ctrl-\` then `z`) |
 | `a`                                               | projects pane: new project — a bordered name field and two kinds, with agent files (`git init` + `AGENTS.md` + `CLAUDE.md` = `@AGENTS.md`, the default) or fresh (`git init`); the new row is selected |
-| `c`                                               | projects or sessions pane (hinted in the projects pane's bar): remove the selected project's unused git worktrees after a `y` confirm (`git worktree remove` without force: ones with uncommitted files stay, branches stay; ones a session runs in or can resume into are skipped) |
+| `c`                                               | projects or sessions pane (hinted in the projects pane's bar): remove the selected project's unused git worktrees after a `y` confirm (`git worktree remove` without force: ones with uncommitted files stay, branches stay; ones a session runs in, or a stopped session can resume into with unmerged work, are skipped) |
 | `dd` · `V` … `d` · `u`                            | projects pane: move the project, or the `V` line selection (`j`/`k` extend, `esc` cancels, mode word `VISUAL`), to the Trash after a `y` confirm — `~/.Trash` on macOS, the freedesktop trash elsewhere, by `rename` (refused across disks, for running projects, and for anything but a direct child of the workspace); `u` puts the last batch back |
 | `w`                                               | workspace switcher: a bordered filter field over the saved workspaces (`config.json` `workspaces`, most recent first, up to 20, each with its project count and `●` on the current one) and `+ add a folder…` (the settings folder browser). `1`–`9` or `enter` switch, `ctrl-d` drops an entry from the list (never the folder). Switching applies the workspace like settings do and stops nothing: other workspaces' sessions run on, the header still counts them, and `!` switches to the workspace of a session that needs you |
 | `/`                                               | search projects: the search row at the top of the projects pane takes the text (FILTER mode: type, `↑`/`↓` pick, `enter` opens the project's sessions and keeps the search, `esc` clears). Works from the sessions pane too |

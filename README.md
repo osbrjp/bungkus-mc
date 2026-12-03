@@ -25,7 +25,7 @@ One small Rust binary, no daemon. A sibling of
 [bungkus-cli](https://github.com/osbrjp/bungkus-cli): same release
 pipeline, same "Daun Pisang" design language.
 
-> **Status:** beta (`0.1.0-beta.16`). Milestones M1–M8 are built; model
+> **Status:** beta (`0.1.0-beta.17`). Milestones M1–M8 are built; model
 > routing (M9) is not.
 
 **Contents:** [Install](#install) · [First run](#first-run) ·
@@ -116,7 +116,8 @@ defaults; change them later with `,`.
 
 **Git worktrees:** a project that is a linked worktree of another project
 in the workspace (its `.git` is a file pointing into that repo) is listed
-right below it as a branch, e.g. `├ i746` under `nrha-timii`.
+right below it as a branch, e.g. `├ i746` under `nrha-timii`, but only
+while an mc session was started in it; otherwise it is hidden.
 
 ---
 
@@ -167,7 +168,7 @@ pane; press one to run it.
 | `dd` | move the project to the Trash, after a confirm |
 | `V` then `d` | the same for a line selection of projects |
 | `u` | undo the move to the Trash |
-| `c` | projects or sessions pane: remove the selected project's unused git worktrees after a confirm — never one a session runs in or can resume into, never one with uncommitted files; branches stay |
+| `c` | projects or sessions pane: remove the selected project's unused git worktrees after a confirm — never one a session runs in or a stopped session can resume into with unmerged work, never one with uncommitted files; branches stay |
 | `w` | workspace switcher (see [Workspace switcher](#workspace-switcher-w)) |
 
 ### App
