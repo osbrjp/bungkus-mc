@@ -128,7 +128,7 @@ agents already store.** No `tool_input` beyond a 200-char description, no
   Policy: 3 s timeout, 64 KiB cap, no retries, skipped silently on failure.
 - **Issue and pull request links.** mc runs the user's `gh` CLI (fixed
   argv, no shell): `gh pr view` and `gh issue view` in each session folder
-  when its branch changes and every 60 s for running sessions, and `gh pr
+  when its branch changes and every 60 s (10 min outside the selected project) for running sessions, and `gh pr
   list` / `gh issue list` when the `i` popup opens, and `gh issue view` /
   `gh pr view` for one description and its comments when `enter` asks,
   plus `gh api repos/…/pulls/<n>/comments` for a pull request's review

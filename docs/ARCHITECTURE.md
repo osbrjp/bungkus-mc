@@ -58,7 +58,7 @@ and Pi's numeric extension reports for usage, §6).
  │   • child waiter ×N → ChildExited{sess, code}  (reader EOF, or 500 ms after wait, §4.1)  │
  │   • socket listener → Hook / Usage                                                       │
  │   • codex usage tail ×N → Usage (§6.3)                                                    │
- │   • proc scan       → Descendants (§3.3, every 2 s while any session runs)               │
+ │   • proc scan       → Descendants (§3.3, 2 s; 10 s while all are quiet)                   │
  │   • update check    → UpdateAvailable (once an hour)                                     │
  │   • route request   → Routed (§13, only for a routed `n` start)                          │
  │   • input reader    → Input (keys, mouse, paste, resize, focus) via ratatui::crossterm   │
@@ -196,8 +196,8 @@ has durable session files; stop + resume is the stage-1 behavior.
 
 ### 3.3 Descendant tracking (dev servers and friends)
 
-- **Observation, not guessing.** Every 2 s while any session runs, one
-  process-tree snapshot is taken and, for each session, the set of
+- **Observation, not guessing.** Every 2 s while any session runs (10 s
+  while none of them writes output), one process-tree snapshot is taken and, for each session, the set of
   processes reachable from the agent's pid via `ppid` is added to that
   session's `descendants` set. A process seen once stays in the set even
   after it reparents to init/launchd. Entries whose `{pid, startTime}` is
@@ -225,7 +225,9 @@ has durable session files; stop + resume is the stage-1 behavior.
 A thread lists them every 5 s (`src/external.rs`) and sends
 `AppEvent::External`; the model keeps the latest list apart from its cards.
 
-- **Claude:** `claude agents --json` (fixed argv, stdin closed, stdout
+- **Claude:** `claude agents --json`, run when a `claude` process came or
+  went and every 30 s otherwise (each run starts the whole runtime, about
+  100 ms of CPU; the listing is kept in between) (fixed argv, stdin closed, stdout
   capped at 1 MiB, killed after 3 s). Each row gives pid, cwd, name,
   session id and `status`: `busy` → working, `idle` → your turn, a status
   about waiting/input/permission → needs you. Rows of `kind`
@@ -294,8 +296,9 @@ number,title,state,url,closingIssuesReferences`, then `gh issue view <n>
 `i{issue#}-…`; without one the issue is the first the pull request
 closes. The read
 runs on a background thread, one at a time, after the 5 s repository
-status: for a folder whose branch is not the one last read, and every 60 s
-for the folders of running sessions. Results are kept per folder in the
+status: for a folder whose branch is not the one last read, and for the
+folders of running sessions every 60 s in the selected project, every
+10 min in the others. Results are kept per folder in the
 model (not in `sessions.json`; they are read again on start) and arrive
 as `AppEvent::Links`. The `i` popup asks `gh pr list` and `gh issue list`
 (30 each) when it opens, and `gh issue view <url> --json body,comments` (or `gh pr
@@ -430,8 +433,8 @@ thread**, one **waiter thread**.
   card's first output (it stops warming up). Output of any other session
   renders nothing until it is selected. Renders for output are at least
   16 ms apart (`FRAME_GAP`), so busy agents streaming small reads cost at
-  most about 60 frames a second; any other event renders at once and does
-  not move that gap, so a typed key's echo is not held back. A deadline
+  most about 60 frames a second; hooks, usage reports and scan results
+  share that gap. Input and ticks render at once and do not move it, so a typed key's echo is not held back. A deadline
   that has passed is a tick before any queued event, so output cannot
   starve the animation.
 - **Kitty keyboard toward the agent.** M3 builds the emulator with
