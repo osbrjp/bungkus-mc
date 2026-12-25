@@ -24,6 +24,10 @@ use crate::ui::sanitise::sanitise;
 /// How long `claude agents --json` may take.
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How often `claude agents --json` runs while the same `claude` processes
+/// are up: each run starts the whole Claude Code runtime.
+const LIST_EVERY: Duration = Duration::from_secs(30);
+
 /// Most output read from the listing command (1 MiB).
 const OUTPUT_MAX: u64 = 1024 * 1024;
 
@@ -227,18 +231,58 @@ fn process_sessions(snapshot: &[Proc]) -> Vec<External> {
         .collect()
 }
 
-/// Lists every supported agent session of this user that can be identified;
-/// the caller drops the ones mc started itself.
-///
-/// # Arguments
-///
-/// * `claude` - The resolved `claude` executable, if installed.
-/// * `uid`    - This user's id.
-#[must_use]
-pub(crate) fn scan(claude: Option<&Path>, uid: u32) -> Vec<External> {
-    let mut all = claude.map(claude_sessions).unwrap_or_default();
-    all.extend(process_sessions(&crate::proc::snapshot(uid)));
-    all
+/// Lists agent sessions again and again, keeping Claude's own listing
+/// between scans.
+#[derive(Debug, Default)]
+pub(crate) struct Scanner {
+    /// When `claude agents` last ran, the `claude` processes up at that
+    /// time, and what it listed.
+    listed: Option<(Instant, Vec<i32>, Vec<External>)>,
+}
+
+impl Scanner {
+    /// Lists every supported agent session of this user that can be
+    /// identified; the caller drops the ones mc started itself.
+    ///
+    /// Claude's listing is run again when a `claude` process came or went,
+    /// and every [`LIST_EVERY`] for the states of the ones that stay.
+    ///
+    /// # Arguments
+    ///
+    /// * `claude` - The resolved `claude` executable, if installed.
+    /// * `uid`    - This user's id.
+    pub(crate) fn scan(&mut self, claude: Option<&Path>, uid: u32) -> Vec<External> {
+        let snapshot = crate::proc::snapshot(uid);
+        let mut all = claude.map_or_else(Vec::new, |program| {
+            self.claude(&snapshot, Instant::now(), || claude_sessions(program))
+        });
+        all.extend(process_sessions(&snapshot));
+        all
+    }
+
+    /// Returns Claude's listing for `snapshot`, calling `list` when the
+    /// kept one is out of date at `now`.
+    fn claude(
+        &mut self,
+        snapshot: &[Proc],
+        now: Instant,
+        list: impl FnOnce() -> Vec<External>,
+    ) -> Vec<External> {
+        let mut up: Vec<i32> = named_processes(snapshot, "claude")
+            .iter()
+            .map(|process| process.pid)
+            .collect();
+        up.sort_unstable();
+        if let Some((at, pids, kept)) = &self.listed
+            && *pids == up
+            && now < *at + LIST_EVERY
+        {
+            return kept.clone();
+        }
+        let fresh = list();
+        self.listed = Some((now, up, fresh.clone()));
+        fresh
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +353,39 @@ mod tests {
         let pi: Vec<i32> = pi_processes(&snapshot).iter().map(|p| p.pid).collect();
         assert_eq!(codex, [20]);
         assert_eq!(pi, [40]);
+    }
+
+    #[test]
+    fn claudes_listing_runs_only_when_a_process_came_or_went_or_it_is_old() {
+        let up = |pids: &[i32]| -> Vec<Proc> {
+            pids.iter()
+                .map(|&pid| Proc {
+                    pid,
+                    ppid: 1,
+                    uid: 501,
+                    start: "s".into(),
+                    comm: "/usr/local/bin/claude".into(),
+                })
+                .collect()
+        };
+        let t0 = Instant::now();
+        let later = t0 + LIST_EVERY;
+        let steps = [
+            (t0, vec![11], true),
+            (t0 + Duration::from_secs(5), vec![11], false),
+            (t0 + Duration::from_secs(5), vec![11, 12], true),
+            (later, vec![12, 11], false),
+            (later + Duration::from_secs(5), vec![11, 12], true),
+        ];
+        let mut scanner = Scanner::default();
+        for (i, (now, pids, want)) in steps.into_iter().enumerate() {
+            let mut ran = false;
+            scanner.claude(&up(&pids), now, || {
+                ran = true;
+                Vec::new()
+            });
+            assert_eq!(ran, want, "step {i}");
+        }
     }
 
     #[test]

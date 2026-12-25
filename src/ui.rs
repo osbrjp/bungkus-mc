@@ -303,9 +303,12 @@ fn draw_terminal(frame: &mut Frame, rect: Rect, popup: bool, model: &Model, them
 /// * `frame` - The frame to draw into; its area is the whole terminal.
 /// * `model` - What to show; its `list_rows` is updated.
 pub(crate) fn draw(frame: &mut Frame, model: &mut Model) {
-    model.frame_rows = Some(model.rows());
+    let held = model.frame_rows.is_some();
+    model.hold_rows();
     draw_frame(frame, model);
-    model.frame_rows = None;
+    if !held {
+        model.frame_rows = None;
+    }
 }
 
 /// Draws one frame of `model`; [`draw`] holds the projects list's rows

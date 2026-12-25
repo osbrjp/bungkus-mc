@@ -36,6 +36,9 @@ use crate::workspace::Project;
 /// (ARCHITECTURE §3.3).
 const SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How much longer a rescan waits while no session writes output.
+const SCAN_QUIET: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// How long after a project-number digit a next digit extends the number
 /// instead of starting a new one (DESIGN §8; bungkus-cli's `jumpWindow`).
 pub(crate) const JUMP_WINDOW: std::time::Duration = std::time::Duration::from_millis(700);
@@ -358,13 +361,15 @@ pub(crate) struct Model {
     pub repos: std::collections::HashMap<PathBuf, crate::app::repo::Status>,
     /// Whether a background read of [`Model::repos`] is under way.
     pub repo_scan: bool,
+    /// When each session folder's status was last asked for.
+    pub repos_at: std::collections::HashMap<PathBuf, Instant>,
     /// The pull request and issue of each session folder's branch, as
     /// last read through `gh`.
     pub links: std::collections::HashMap<PathBuf, crate::app::links::Links>,
     /// Whether a background read of [`Model::links`] is under way.
     pub links_scan: bool,
-    /// When the links of the running sessions were last read again.
-    pub links_at: Option<Instant>,
+    /// When each session folder's links were last asked for.
+    pub links_at: std::collections::HashMap<PathBuf, Instant>,
     /// Shows every key mc receives in the hint line (`BUNGKUS_MC_DEBUG_KEYS`),
     /// to find chords a terminal keeps for itself.
     pub debug_keys: bool,
@@ -374,6 +379,8 @@ pub(crate) struct Model {
     /// Whether mc runs in kitty (`KITTY_WINDOW_ID`): `ctrl-h/j/k/l` past
     /// mc's edges then move to kitty's neighbouring window.
     pub kitty: bool,
+    /// A PTY event came since `IS_VIM` was last set on kitty's window.
+    pub kitty_due: bool,
     /// Every session id this mc loaded or started (forgotten ones too), so a
     /// save replaces only its own records in the shared `sessions.json`.
     pub known: std::collections::HashSet<SessionId>,
@@ -425,8 +432,8 @@ pub(crate) struct Model {
     /// The "elsewhere" row that ends the projects list while an outside
     /// session runs in no project folder; its path is empty.
     pub elsewhere: Project,
-    /// The projects list's rows while [`crate::ui::draw`] draws a frame,
-    /// so [`Model::grouped`] runs once per frame; `None` between frames.
+    /// The projects list's rows, held by [`Model::hold_rows`] while nothing
+    /// they depend on can change; `None` while an event is applied.
     pub frame_rows: Option<(Vec<Row>, Option<Rest>)>,
 }
 
@@ -531,9 +538,10 @@ impl Model {
             external: Vec::new(),
             repos: std::collections::HashMap::new(),
             repo_scan: false,
+            repos_at: std::collections::HashMap::new(),
             links: std::collections::HashMap::new(),
             links_scan: false,
-            links_at: None,
+            links_at: std::collections::HashMap::new(),
             poke: None,
             notice: None,
             popup: None,
@@ -544,6 +552,7 @@ impl Model {
             restart: false,
             known: std::collections::HashSet::new(),
             kitty: false,
+            kitty_due: false,
             find_seq: 0,
             visual: None,
             marks: Vec::new(),
@@ -600,8 +609,8 @@ impl Model {
     /// Nothing is grouped while a search is typed (it finds every
     /// project), or when no project or every project is recent.
     ///
-    /// While a frame is drawn this reads [`Model::frame_rows`] instead of
-    /// working them out again.
+    /// While the rows are held ([`Model::hold_rows`]) this reads them
+    /// instead of working them out again.
     fn grouped(&self) -> (Vec<&Project>, Option<Rest>) {
         let fresh;
         let (rows, rest) = if let Some((rows, rest)) = &self.frame_rows {
@@ -611,6 +620,15 @@ impl Model {
             (&fresh.0, fresh.1)
         };
         (rows.iter().map(|row| self.row(*row)).collect(), rest)
+    }
+
+    /// Works the rows of the projects list out once and holds them, so the
+    /// many readers between two events (the frame, the deadline, the pane
+    /// sizes) and every chunk of agent output share them.
+    pub(crate) fn hold_rows(&mut self) {
+        if self.frame_rows.is_none() {
+            self.frame_rows = Some(self.rows());
+        }
     }
 
     /// Returns the project a [`Row`] of the projects list shows.
@@ -636,14 +654,32 @@ impl Model {
             .iter()
             .any(|c| self.is_quick(c))
             .then_some(Row::Quick);
+        // One pass over the cards and one over the outside sessions: asking
+        // both again for every project is what kept a core busy.
+        let mut starts = std::collections::HashMap::<&Path, Instant>::new();
+        let mut live = std::collections::HashSet::<&Path>::new();
+        let known: std::collections::HashSet<&Path> =
+            self.projects.iter().map(|p| p.path.as_path()).collect();
+        for card in &self.cards {
+            let home = card.project.as_path();
+            let start = starts.entry(home).or_insert(card.started);
+            *start = card.started.max(*start);
+            if !card.running() {
+                continue;
+            }
+            live.insert(home);
+            if known.contains(home) {
+                let added = card.usage.iter().flat_map(|u| &u.added_dirs);
+                live.extend(added.flat_map(|dir| dir.ancestors()));
+            }
+        }
+        let outside = self.external.iter().filter(|e| !self.is_ours(e));
+        live.extend(outside.flat_map(|e| e.cwd.ancestors()));
         // Per family: whether a session runs in it now, and its latest start.
         let mut used = std::collections::HashMap::<&str, (bool, Option<Instant>)>::new();
         for project in &self.projects {
-            let cards = || self.cards.iter().filter(|c| c.project == project.path);
-            let live = cards().any(Card::running)
-                || !self.external_in(&project.path).is_empty()
-                || self.shared(&project.path);
-            let latest = cards().map(|c| c.started).max();
+            let live = live.contains(project.path.as_path());
+            let latest = starts.get(project.path.as_path()).copied();
             if live || latest.is_some() {
                 let entry = used.entry(family(project)).or_default();
                 *entry = (entry.0 || live, entry.1.max(latest));
@@ -661,7 +697,7 @@ impl Model {
         // its repository), unless one of mc's sessions was started in it.
         let listed = |i: &usize| {
             let project = &self.projects[*i];
-            project.worktree_of.is_none() || self.cards.iter().any(|c| c.project == project.path)
+            project.worktree_of.is_none() || starts.contains_key(project.path.as_path())
         };
         let (first, rest): (Vec<Row>, Vec<Row>) = (0..self.projects.len())
             .filter(listed)
@@ -842,16 +878,21 @@ impl Model {
         self.external
             .iter()
             .filter(|e| inside(e))
-            .filter(|e| {
-                !self.cards.iter().any(|c| {
-                    c.pid == Some(e.pid)
-                        || c.descendants.procs.iter().any(|p| p.pid == e.pid)
-                        || e.session_id.as_ref().is_some_and(|id| {
-                            c.agent_session.as_ref() == Some(id) || c.id.0.to_string() == *id
-                        })
-                })
-            })
+            .filter(|e| !self.is_ours(e))
             .collect()
+    }
+
+    /// Returns whether mc started the listed session `e`: by pid, by a
+    /// tracked descendant's pid, or by the agent's session id.
+    fn is_ours(&self, e: &External) -> bool {
+        let id = e.session_id.as_deref();
+        let uuid = id.and_then(|id| uuid::Uuid::parse_str(id).ok());
+        self.cards.iter().any(|c| {
+            c.pid == Some(e.pid)
+                || uuid == Some(c.id.0)
+                || (id.is_some() && c.agent_session.as_deref() == id)
+                || c.descendants.procs.iter().any(|p| p.pid == e.pid)
+        })
     }
 
     /// Returns the selected outside session: the selection runs past the
@@ -905,6 +946,20 @@ impl Model {
                     .any(|&i| self.cards[i].running()))
     }
 
+    /// Returns when the next process scan is due: [`SCAN_EVERY`] after the
+    /// last one when a session wrote output since then, [`SCAN_QUIET`] later
+    /// when none did (an idle agent starts nothing).
+    fn scan_deadline(&self) -> Option<Instant> {
+        let at = self.next_scan?;
+        let wrote = |c: &Card| c.pty.as_ref().and_then(|p| p.last_output);
+        let active = self
+            .cards
+            .iter()
+            .filter_map(wrote)
+            .any(|wrote| wrote + SCAN_EVERY >= at);
+        Some(if active { at } else { at + SCAN_QUIET })
+    }
+
     /// Returns when the loop must wake without input: a synchronized update
     /// to flush, a stop grace period ending, or the animation tick.
     #[must_use]
@@ -927,7 +982,7 @@ impl Model {
             .filter(|at| *at > self.now);
         let tick = self.animating().then_some(tick);
         let scan = self
-            .next_scan
+            .scan_deadline()
             .filter(|_| self.cards.iter().any(Card::running));
         let plans = self.plan_deadline();
         let takeover = self.take_over_deadline();
@@ -955,7 +1010,11 @@ impl Model {
     /// popup may show one). A card's first output counts too, since the card
     /// then stops saying it is warming up. A change to any other session's
     /// emulator is dropped: selecting it is an event that renders anyway.
+    ///
+    /// The loop asks this once the events of a wake-up are applied, so the
+    /// projects list's rows are held from here on ([`Model::hold_rows`]).
     pub(crate) fn screen_changed(&mut self) -> bool {
+        self.hold_rows();
         let selected = self.selected_card().map(|i| self.cards[i].id);
         let (popup, mut changed) = (self.popup, std::mem::take(&mut self.first_output));
         for card in &mut self.cards {
@@ -1029,6 +1088,11 @@ impl Model {
     ///
     /// The command the loop must run, if any.
     pub(crate) fn update(&mut self, event: AppEvent) -> Option<Cmd> {
+        // Output only feeds an emulator: the rows and the selection stand.
+        if matches!(event, AppEvent::Pty(PtyEvent::Output(..))) {
+            return self.handle(event);
+        }
+        self.frame_rows = None;
         let pinned = (!matches!(event, AppEvent::Input(_))).then(|| {
             (
                 self.selected_project().map(|p| p.path.clone()),
@@ -1073,7 +1137,7 @@ impl Model {
                     return Some(cmd);
                 }
                 let running = self.cards.iter().any(Card::running);
-                match self.next_scan {
+                match self.scan_deadline() {
                     Some(at) if running && self.now >= at => {
                         self.next_scan = Some(self.now + SCAN_EVERY);
                         return Some(Cmd::Scan);
@@ -1087,8 +1151,7 @@ impl Model {
                 self.set_activity(crate::app::activity::own_pid(), &sample);
             }
             AppEvent::Repos(repos) => {
-                self.repos = repos.into_iter().collect();
-                self.repo_scan = false;
+                self.set_repos(repos);
             }
             AppEvent::Links(read) => self.set_links(read),
             AppEvent::LinkList(folder, list) => self.set_link_list(&folder, list),
@@ -1191,9 +1254,12 @@ impl Model {
             .find(|c| c.id.0.hyphenated().to_string() == wire.mc_session)?;
         if let Some(usage) = wire.usage {
             if !usage.limits.is_empty() {
-                self.limits[card.kind as usize].clone_from(&usage.limits);
+                let limits = &mut self.limits[card.kind as usize];
+                // Reports come several times a second and a save is synced to
+                // the disk: only new figures are worth one.
+                self.state_dirty |= *limits != usage.limits;
+                limits.clone_from(&usage.limits);
                 self.limits_at[card.kind as usize] = Some(now);
-                self.state_dirty = true;
             }
             card.report(usage);
             return None;
@@ -1234,9 +1300,10 @@ impl Model {
     /// Applies usage from the Codex rollout reader.
     fn codex_usage(&mut self, id: SessionId, usage: Usage) {
         if !usage.limits.is_empty() {
-            self.limits[Kind::Codex as usize].clone_from(&usage.limits);
+            let limits = &mut self.limits[Kind::Codex as usize];
+            self.state_dirty |= *limits != usage.limits;
+            limits.clone_from(&usage.limits);
             self.limits_at[Kind::Codex as usize] = Some(self.now);
-            self.state_dirty = true;
         }
         if let Some(card) = self.card_mut(id) {
             card.report(usage);
@@ -2271,6 +2338,51 @@ pub(crate) mod tests {
 
     pub(crate) fn press(code: KeyCode) -> AppEvent {
         AppEvent::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    }
+
+    #[test]
+    fn output_keeps_the_held_rows_and_every_other_event_drops_them() {
+        let mut m = sample(&["a", "b"]);
+        let (id, _writes) = with_session(&mut m, "s");
+        m.screen_changed();
+        assert_eq!(m.frame_rows, Some(m.rows()));
+        m.update(AppEvent::Pty(PtyEvent::Output(id, b"x".to_vec())));
+        assert_eq!(m.frame_rows, Some(m.rows()), "output changes no row");
+        m.update(AppEvent::Pty(PtyEvent::Exited(id, Some(0))));
+        assert_eq!(m.frame_rows, None);
+    }
+
+    /// The owner's machine: `cargo test --release -- --ignored --nocapture
+    /// cost_of_an_output_event`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn cost_of_an_output_event() {
+        let names: Vec<String> = (0..110).map(|i| format!("project-{i:03}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut m = sample(&names);
+        m.show_rest = true;
+        let mut ids = Vec::new();
+        for i in 0..83 {
+            m.select_project(&m.projects[i % 23].path.clone());
+            let (id, writes) = with_session(&mut m, "s");
+            if i >= 32 {
+                m.cards[i].state = State::Stopped;
+            }
+            ids.push((id, writes));
+        }
+        let n = 2_000_u32;
+        let from = Instant::now();
+        for i in 0..n {
+            let id = ids[i as usize % 32].0;
+            m.update(AppEvent::Pty(PtyEvent::Output(id, b"x".to_vec())));
+            let _ = (m.screen_changed(), m.deadline(m.now));
+        }
+        eprintln!("output event: {:?}", from.elapsed() / n);
+        let from = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(m.rows());
+        }
+        eprintln!("rows: {:?}", from.elapsed() / n);
     }
 
     #[test]

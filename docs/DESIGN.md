@@ -508,7 +508,10 @@ whether there is a header line.
   works in (its worktree when it has one; `detached` without a branch),
   then `clean` or `N changed` (staged, unstaged, unmerged and untracked
   files), then `↑N` / `↓N` against the upstream when not zero. The branch
-  is cut short first. Read every 5 s; absent outside a repository.
+  is cut short first; absent outside a repository. In the selected
+  project a folder is read within 5 s of its session writing output, else
+  every 60 s; elsewhere at most every 60 s, and only after output (a
+  `git status` of a large repository costs over 100 ms of CPU).
   When the branch has an issue or a pull request on GitHub (issue #188)
   their numbers end the line: `i188-… · clean · #188 PR #189`. The pull
   request is the one `gh pr view` finds for the branch; the issue is the
