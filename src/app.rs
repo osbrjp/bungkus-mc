@@ -75,9 +75,12 @@ const CHANNEL_CAPACITY: usize = 64;
 const FOLDER_DELAY: Duration = Duration::from_millis(300);
 
 /// How often the pull request and issue of a running session's branch are
-/// read again: two `gh` calls per folder, well inside GitHub's hourly
-/// limit of 5000 for a handful of sessions.
+/// read again, in the selected project: two `gh` calls per folder, over
+/// 100 ms of CPU each.
 const LINKS_EVERY: Duration = Duration::from_mins(1);
+
+/// The same for the running sessions of every other project.
+const LINKS_EVERY_HIDDEN: Duration = Duration::from_mins(10);
 
 /// How often sessions outside mc are listed (ARCHITECTURE §3.4).
 const EXTERNAL_EVERY: Duration = Duration::from_secs(5);
@@ -99,8 +102,9 @@ pub(crate) enum AppEvent {
     Activity(crate::proc::usage::Sample),
     /// Agent sessions running outside mc (every [`EXTERNAL_EVERY`]).
     External(Vec<crate::external::External>),
-    /// The git branch and status of the session folders in a repository.
-    Repos(Vec<(PathBuf, repo::Status)>),
+    /// The git branch and status of the session folders that were read;
+    /// `None` for one that is in no repository.
+    Repos(Vec<(PathBuf, Option<repo::Status>)>),
     /// The pull request and issue of the session folders that were read.
     Links(Vec<(PathBuf, links::Links)>),
     /// The open pull requests and issues `gh` listed for the popup opened
@@ -271,6 +275,7 @@ pub(crate) fn run(mut model: Model, env: &Env) -> io::Result<bool> {
         resize_sessions(&mut model);
         if pacer.ready(model.now) {
             terminal.draw(|frame| ui::draw(frame, &mut model))?;
+            pass_keys_on(&mut model);
             pacer.drawn(model.now);
         }
         announce(&mut model, env, &mut title);
@@ -287,9 +292,7 @@ pub(crate) fn run(mut model: Model, env: &Env) -> io::Result<bool> {
         }
         for event in std::iter::once(first).chain(rx.try_iter()) {
             model.now = Instant::now();
-            if !matches!(event, AppEvent::Pty(PtyEvent::Output(..))) {
-                pacer.at_once(model.now);
-            }
+            pacer.event(&event, model.now);
             before_event(&mut model, &event);
             if matches!(event, AppEvent::External(_) | AppEvent::Worktrees(_)) {
                 rescan(&mut model);
@@ -367,9 +370,10 @@ fn wait(
 /// Decides when the loop renders (ARCHITECTURE §4.1): on a dirty flag,
 /// never on a fixed timer.
 ///
-/// Every event but agent output makes a render due at once. Output makes
-/// one due only when it changed an emulator that can be on screen
-/// ([`Model::screen_changed`]), and renders for output are at least
+/// Input and ticks make a render due at once. Output makes one due only
+/// when it changed an emulator that can be on screen
+/// ([`Model::screen_changed`]). Renders for output, hooks and other
+/// background reports are at least
 /// [`FRAME_GAP`] apart, so busy agents streaming small reads cost a bounded
 /// number of frames. Other renders do not move that gap: the echo of a
 /// typed key is not held back by the render for the key itself.
@@ -397,6 +401,17 @@ impl Pacer {
     /// Makes a render due at `now`.
     fn at_once(&mut self, now: Instant) {
         self.due_by(now);
+    }
+
+    /// Makes a render due for `event` at `now`: at once for input and
+    /// ticks, paced like output for reports that arrive by themselves
+    /// (hooks, usage, scans). Output itself is up to [`Self::output`].
+    fn event(&mut self, event: &AppEvent, now: Instant) {
+        match event {
+            AppEvent::Pty(PtyEvent::Output(..)) => {}
+            AppEvent::Input(_) | AppEvent::Tick => self.at_once(now),
+            _ => self.output(now),
+        }
     }
 
     /// Makes a render due for agent output that changed the screen at `now`:
@@ -430,17 +445,28 @@ impl Pacer {
     }
 }
 
-/// Runs before each event is applied: ends overdue synchronized updates in
-/// every emulator and, in kitty, sets [`KITTY_PASS_KEYS_ON`] again after a
-/// PTY event.
+/// Runs before each event is applied: lets go of the held projects list
+/// rows ([`Model::hold_rows`]) unless the event is agent output, ends
+/// overdue synchronized updates in every emulator and, after a PTY event,
+/// asks for [`pass_keys_on`].
 fn before_event(model: &mut Model, event: &AppEvent) {
+    if !matches!(event, AppEvent::Pty(PtyEvent::Output(..))) {
+        model.frame_rows = None;
+    }
     for card in &mut model.cards {
         if let Some(pty) = card.pty.as_mut() {
             pty.flush_sync();
         }
     }
     model.tools_mut().for_each(Session::flush_sync);
-    if model.kitty && matches!(event, AppEvent::Pty(_)) {
+    model.kitty_due |= matches!(event, AppEvent::Pty(_));
+}
+
+/// Sets [`KITTY_PASS_KEYS_ON`] again, in kitty, when a PTY event came since
+/// the last time. Runs with a render, not for every chunk of output: each
+/// write wakes kitty.
+fn pass_keys_on(model: &mut Model) {
+    if std::mem::take(&mut model.kitty_due) && model.kitty {
         write_host(KITTY_PASS_KEYS_ON);
     }
 }
@@ -527,11 +553,9 @@ fn start_background(
     );
     let tx = tx.clone();
     thread::spawn(move || {
+        let mut scanner = crate::external::Scanner::default();
         while tx
-            .send(AppEvent::External(crate::external::scan(
-                claude.as_deref(),
-                uid,
-            )))
+            .send(AppEvent::External(scanner.scan(claude.as_deref(), uid)))
             .is_ok()
         {
             thread::sleep(EXTERNAL_EVERY);
@@ -679,16 +703,14 @@ fn sample_activity(tx: &SyncSender<AppEvent>) {
     });
 }
 
-/// Reads the git branch and status of every session folder on a
-/// background thread (every [`EXTERNAL_EVERY`], one read at a time) and
-/// reports them as [`AppEvent::Repos`].
+/// Reads the git branch and status of the session folders that are due
+/// ([`Model::repos_due`], asked every [`EXTERNAL_EVERY`]) on a background
+/// thread, one read at a time, and reports them as [`AppEvent::Repos`].
 fn scan_repos(model: &mut Model, tx: &SyncSender<AppEvent>) {
     if model.repo_scan {
         return;
     }
-    let mut folders: Vec<PathBuf> = model.cards.iter().map(Card::folder).collect();
-    folders.sort();
-    folders.dedup();
+    let folders = model.repos_due();
     if folders.is_empty() {
         return;
     }
@@ -697,7 +719,7 @@ fn scan_repos(model: &mut Model, tx: &SyncSender<AppEvent>) {
     thread::spawn(move || {
         let repos = folders
             .into_iter()
-            .filter_map(|folder| Some((repo::Status::read(&folder)?, folder)))
+            .map(|folder| (repo::Status::read(&folder), folder))
             .map(|(status, folder)| (folder, status))
             .collect();
         // reason: mc may have quit meanwhile.
@@ -762,21 +784,28 @@ fn read_diff(root: PathBuf, file: diff::File, tx: &SyncSender<AppEvent>) {
 /// [`AppEvent::Links`].
 ///
 /// A folder is read when its branch is not the one its links were read
-/// for, and the folders of running sessions again every [`LINKS_EVERY`],
-/// so a pull request opened meanwhile shows up. Each folder is read with
+/// for, and the folders of running sessions again every [`LINKS_EVERY`]
+/// ([`LINKS_EVERY_HIDDEN`] outside the selected project), so a pull request
+/// opened meanwhile shows up. Each folder is read with
 /// its workspace's `gh` config folder ([`Config::gh_config_dir`]).
 fn scan_links(model: &mut Model, config: &Config, tx: &SyncSender<AppEvent>) {
     if model.links_scan {
         return;
     }
-    let stale = model
-        .links_at
-        .is_none_or(|at| model.now >= at + LINKS_EVERY);
+    let shown = model.project_cards();
     let mut due: Vec<(PathBuf, String)> = model
         .cards
         .iter()
-        .filter_map(|card| {
+        .enumerate()
+        .filter_map(|(i, card)| {
             let folder = card.folder();
+            let every = if shown.contains(&i) {
+                LINKS_EVERY
+            } else {
+                LINKS_EVERY_HIDDEN
+            };
+            let asked = model.links_at.get(&folder);
+            let stale = asked.is_none_or(|&at| model.now >= at + every);
             let branch = &model.repos.get(&folder)?.branch;
             let read = model.links.get(&folder).map(|links| &links.branch) == Some(branch);
             (!read || (stale && card.running())).then(|| (folder, branch.clone()))
@@ -788,9 +817,9 @@ fn scan_links(model: &mut Model, config: &Config, tx: &SyncSender<AppEvent>) {
         return;
     }
     model.links_scan = true;
-    if stale {
-        model.links_at = Some(model.now);
-    }
+    let now = model.now;
+    let asked = due.iter().map(|(folder, _)| (folder.clone(), now));
+    model.links_at.extend(asked);
     let home = model.home.as_deref();
     let due: Vec<_> = due
         .into_iter()
@@ -901,7 +930,8 @@ fn kitty_focus(side: &str) {
 /// The kitty user variable kitty's `map --when-focus-on var:IS_VIM=true`
 /// rules test, so `ctrl-h/j/k/l` reach mc instead of moving kitty windows.
 ///
-/// Written at start and again after every PTY event: a program inside mc
+/// Written at start and again with the render after a PTY event
+/// ([`pass_keys_on`]): a program inside mc
 /// (vim-kitty-navigator, over `KITTY_LISTEN_ON`) sets the variable to
 /// `false` on mc's window when it quits, and its last output comes after.
 const KITTY_PASS_KEYS_ON: &[u8] = b"\x1b]1337;SetUserVar=IS_VIM=dHJ1ZQ==\x07";
@@ -2056,6 +2086,18 @@ mod tests {
         pacer.drawn(at(11));
         pacer.output(at(11));
         assert!(pacer.ready(at(11)));
+    }
+
+    #[test]
+    fn background_reports_are_paced_and_input_is_not() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start);
+        pacer.event(&AppEvent::Repos(Vec::new()), start);
+        pacer.drawn(start);
+        pacer.event(&AppEvent::Repos(Vec::new()), start);
+        assert_eq!(pacer.pending(), Some(start + FRAME_GAP));
+        pacer.event(&AppEvent::Input(Event::FocusGained), start);
+        assert!(pacer.ready(start));
     }
 
     #[test]

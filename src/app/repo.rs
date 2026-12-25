@@ -5,10 +5,19 @@
 //! `--no-optional-locks` keeps mc from taking the index lock an agent's
 //! own git command may need.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::app::model::Model;
 use crate::ui::sanitise::{sanitise, truncate};
+
+/// How often a folder is read again when nothing says it changed, or when
+/// its card is not on screen. A `git status` of a large repository costs
+/// over 100 ms of CPU, so reading every folder on every scan keeps half a
+/// core busy with a few dozen sessions.
+const REPO_EVERY: Duration = Duration::from_mins(1);
 
 /// Longest branch name kept, in characters.
 const BRANCH_MAX: usize = 64;
@@ -94,9 +103,109 @@ impl Status {
     }
 }
 
+impl Model {
+    /// Returns the session folders whose git status is to be read now,
+    /// sorted, and notes the time for each.
+    ///
+    /// A folder never read is due. One of the selected project is due when
+    /// one of its sessions wrote output since the last read, and every
+    /// [`REPO_EVERY`] otherwise (an edit made outside mc). Any other folder
+    /// is due after [`REPO_EVERY`], and only when one of its sessions wrote
+    /// output meanwhile; a stopped session's folder waits until its project
+    /// is selected.
+    pub(crate) fn repos_due(&mut self) -> Vec<PathBuf> {
+        let shown: HashSet<usize> = self.project_cards().into_iter().collect();
+        let mut due = Vec::new();
+        let mut folders = HashSet::new();
+        for (i, card) in self.cards.iter().enumerate() {
+            let folder = card.folder();
+            let is_due = self.repos_at.get(&folder).is_none_or(|&at| {
+                let old = self.now >= at + REPO_EVERY;
+                let wrote = card.pty.as_ref().and_then(|p| p.last_output);
+                let active = wrote.is_some_and(|wrote| wrote > at);
+                if shown.contains(&i) {
+                    active || old
+                } else {
+                    active && old
+                }
+            });
+            if is_due {
+                due.push(folder.clone());
+            }
+            folders.insert(folder);
+        }
+        due.sort();
+        due.dedup();
+        self.repos_at.retain(|folder, _| folders.contains(folder));
+        self.repos.retain(|folder, _| folders.contains(folder));
+        let now = self.now;
+        self.repos_at
+            .extend(due.iter().map(|folder| (folder.clone(), now)));
+        due
+    }
+
+    /// Takes over the statuses a scan read; a folder that is in no
+    /// repository any more loses its status, the others keep theirs.
+    pub(crate) fn set_repos(&mut self, read: Vec<(PathBuf, Option<Status>)>) {
+        self.repo_scan = false;
+        for (folder, status) in read {
+            match status {
+                Some(status) => self.repos.insert(folder, status),
+                None => self.repos.remove(&folder),
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::app::AppEvent;
+    use crate::app::model::tests::{sample, with_session};
+    use crate::app::sessions::State;
+    use crate::term::PtyEvent;
+
+    #[test]
+    fn a_folder_is_read_only_when_its_status_can_have_changed() {
+        let mut m = sample(&["a", "b"]);
+        let (a, _wa) = with_session(&mut m, "in a");
+        m.select_project(&m.projects[1].path.clone());
+        let (b, _wb) = with_session(&mut m, "in b");
+        m.select_project(&m.projects[0].path.clone());
+        let (in_a, in_b) = (m.projects[0].path.clone(), m.projects[1].path.clone());
+        let write = |m: &mut Model, id| {
+            m.update(AppEvent::Pty(PtyEvent::Output(id, b"x".to_vec())));
+        };
+        let t0 = m.now;
+        assert_eq!(m.repos_due(), [in_a.clone(), in_b.clone()], "never read");
+        assert!(m.repos_due().is_empty(), "nothing happened");
+        write(&mut m, a);
+        write(&mut m, b);
+        m.now = Instant::now();
+        assert_eq!(
+            m.repos_due(),
+            std::slice::from_ref(&in_a),
+            "on screen and active"
+        );
+        m.now = t0 + REPO_EVERY * 2;
+        assert_eq!(m.repos_due(), [in_a.clone(), in_b.clone()], "both are old");
+        m.now += REPO_EVERY;
+        m.cards[1].state = State::Stopped;
+        assert_eq!(m.repos_due(), [in_a], "b is quiet and off screen");
+        m.select_project(&in_b);
+        assert_eq!(m.repos_due(), [in_b], "b came on screen");
+    }
+
+    #[test]
+    fn a_partial_scan_keeps_the_other_folders_statuses() {
+        let status = |branch: &str| Status::parse(&format!("# branch.head {branch}\n"));
+        let mut m = sample(&["a"]);
+        m.set_repos(vec![("/a".into(), status("x")), ("/b".into(), status("y"))]);
+        m.set_repos(vec![("/a".into(), None)]);
+        assert_eq!(m.repos.keys().collect::<Vec<_>>(), [Path::new("/b")]);
+    }
 
     #[test]
     fn parses_branch_counts_and_changes_and_fits_the_label() {

@@ -54,10 +54,12 @@ pub(crate) fn scan(workspace: &Path) -> std::io::Result<Vec<Project>> {
             })
         })
         .collect();
+    let listed: std::collections::HashSet<PathBuf> =
+        projects.iter().map(|p| resolved(&p.path)).collect();
     let elsewhere: Vec<Project> = projects
         .iter()
         .flat_map(|p| linked_worktrees(&p.path))
-        .filter(|folder| !projects.iter().any(|p| same_dir(&p.path, folder)))
+        .filter(|folder| !listed.contains(&resolved(folder)))
         .map(|path| Project {
             name: sanitise(
                 &path.file_name().unwrap_or_default().to_string_lossy(),
@@ -98,12 +100,16 @@ fn linked_worktrees(repo: &Path) -> Vec<PathBuf> {
 /// (worktrees sorted by name) and names that project in `worktree_of`; a
 /// worktree whose repository is not in the list stays where it is.
 fn nest_worktrees(projects: &[Project]) -> Vec<Project> {
-    let mains: Vec<Option<PathBuf>> = projects.iter().map(|p| main_repo(&p.path)).collect();
+    let mains: Vec<Option<PathBuf>> = projects
+        .iter()
+        .map(|p| main_repo(&p.path).map(|main| resolved(&main)))
+        .collect();
+    let folders: Vec<PathBuf> = projects.iter().map(|p| resolved(&p.path)).collect();
     let parent_of = |i: usize| {
         let main = mains[i].as_ref()?;
-        projects
+        folders
             .iter()
-            .position(|p| same_dir(&p.path, main))
+            .position(|folder| folder == main)
             .filter(|&j| j != i && mains[j].is_none())
     };
     let parents: Vec<Option<usize>> = (0..projects.len()).map(parent_of).collect();
@@ -123,6 +129,13 @@ fn nest_worktrees(projects: &[Project]) -> Vec<Project> {
         }
     }
     out
+}
+
+/// Returns `path` with its symlinks resolved, or as it is when it does not
+/// exist. Lists are resolved once and compared, not pair by pair: the scan
+/// runs on the UI thread.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Returns whether two paths name the same folder (symlinks resolved).
